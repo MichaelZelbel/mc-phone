@@ -165,7 +165,23 @@ class ServiceTests(unittest.TestCase):
                 service.tick()   # the first call finished
                 service.tick()   # the second must not dial: the limit of one is used
                 self.assertEqual(dial.call_count, 1)
-        self.assertEqual(service.rpc({'action': 'result', 'job_id': 'order-b'})['status'], 'queued')
+        # It ends with the reason. Left waiting, it would have been dialled a moment after midnight.
+        ended = service.rpc({'action': 'result', 'job_id': 'order-b'})
+        self.assertEqual((ended['status'], ended['result']['outcome']), ('finished', 'not_called'))
+        self.assertIn('daily limit of 1', ended['result']['message'])
+
+    def test_an_order_that_waited_too_long_is_not_dialled(self):
+        # The worker was away (the computer slept): an order from the afternoon must not ring somebody at night.
+        self.submit()
+        with service.database() as db:
+            db.execute('UPDATE jobs SET created=?', (time.time() - service.MAX_WAIT - 1,))
+            db.commit()
+        with patch.object(service.phone, 'call') as dial:
+            service.tick()
+            dial.assert_not_called()
+        ended = service.rpc({'action': 'result', 'job_id': self.job['job_id']})
+        self.assertEqual((ended['status'], ended['result']['outcome']), ('finished', 'not_called'))
+        self.assertEqual(service.rpc({'action': 'health'})['calls_today'], 0)
 
     def test_unknown_action_and_unknown_job(self):
         with self.assertRaises(ValueError):
