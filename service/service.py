@@ -59,6 +59,11 @@ def dialed_today(db):
     return db.execute('SELECT COUNT(*) FROM jobs WHERE dialed IS NOT NULL AND dialed >= ?', (start,)).fetchone()[0]
 
 
+def waiting_today(db):
+    """Orders that are queued and will dial today: they are calls of the day already, though not yet dialled."""
+    return db.execute("SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()[0]
+
+
 def rpc(request):
     action = request.get('action')
     with database() as db:
@@ -67,7 +72,8 @@ def rpc(request):
             return {'service': 'mc-phone',
                     'worker_recent': heartbeat.exists() and time.time() - heartbeat.stat().st_mtime < 30,
                     'configured': bool(phone.setting('AGENT_ID') and phone.setting('NUMBER_ID')),
-                    'calls_today': dialed_today(db), 'daily_limit': int(phone.setting('DAILY_LIMIT', '5'))}
+                    'calls_today': dialed_today(db), 'calls_waiting': waiting_today(db),
+                    'daily_limit': int(phone.setting('DAILY_LIMIT', '5'))}
         if action == 'prepare':
             # The order alone. The person's words and the source are submit's business.
             body = request['body']
@@ -79,14 +85,17 @@ def rpc(request):
             body = request['body']
             job = validate(body)
             encoded = json.dumps(body, sort_keys=True, ensure_ascii=False)
+            db.execute('BEGIN IMMEDIATE')  # the count and the insert are one step: two orders cannot both fit the last place
             prior = db.execute('SELECT body,status FROM jobs WHERE id=?', (job['job_id'],)).fetchone()
             if prior:
                 if prior['body'] != encoded:
                     raise ValueError('That job_id already belongs to a different order. Use a new one.')
                 return {'job_id': job['job_id'], 'status': prior['status'], 'duplicate_avoided': True}
             limit = int(phone.setting('DAILY_LIMIT', '5'))
-            if dialed_today(db) >= limit:
-                raise ValueError('The daily limit of %d calls is used up. Nothing was queued.' % limit)
+            # Dialled calls and the ones still waiting both count: before, only the dialled ones did, so a
+            # worker that was busy or away let any number of orders in (twelve were dialled with a limit of five).
+            if dialed_today(db) + waiting_today(db) >= limit:
+                raise ValueError('The daily limit of %d calls is used up or already promised to waiting orders. Nothing was queued.' % limit)
             db.execute('INSERT INTO jobs (id,body,status,created) VALUES (?,?,?,?)',
                        (job['job_id'], encoded, 'queued', time.time()))
             return {'job_id': job['job_id'], 'status': 'queued'}
@@ -134,6 +143,10 @@ def tick():
             finish(db, row['id'], result)
         if not db.execute("SELECT 1 FROM jobs WHERE status='in_progress'").fetchone():
             row = db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+            # The limit is checked again here, just before dialling: it may have been lowered, or other
+            # calls dialled, since the order was accepted. The order stays queued; nothing is dropped.
+            if row and dialed_today(db) >= int(phone.setting('DAILY_LIMIT', '5')):
+                row = None
             if row:
                 body = json.loads(row['body'])
                 try:

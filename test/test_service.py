@@ -137,6 +137,36 @@ class ServiceTests(unittest.TestCase):
                 self.submit()
             self.assertEqual(service.rpc({'action': 'health'})['calls_today'], 1)
 
+    def test_waiting_orders_count_against_the_daily_limit(self):
+        # Found in review: twelve orders were dialled with a limit of five, because only dialled calls counted.
+        with patch.dict(os.environ, {'GODSPEED_PHONE_DAILY_LIMIT': '2'}):
+            for n in range(2):
+                order = dict(self.job, job_id='order-%d' % n)
+                self.body = dict(self.body, job=order, approved_fingerprint=call.fingerprint(order))
+                self.assertEqual(self.submit()['status'], 'queued')
+            third = dict(self.job, job_id='order-2')
+            self.body = dict(self.body, job=third, approved_fingerprint=call.fingerprint(third))
+            with self.assertRaisesRegex(ValueError, 'daily limit'):
+                self.submit()
+            health = service.rpc({'action': 'health'})
+            self.assertEqual((health['calls_today'], health['calls_waiting']), (0, 2))
+
+    def test_the_limit_is_checked_again_just_before_dialling(self):
+        with patch.dict(os.environ, {'GODSPEED_PHONE_DAILY_LIMIT': '2'}):
+            self.submit()
+            self.body = dict(self.body, job=dict(self.job, job_id='order-b'),
+                             approved_fingerprint=call.fingerprint(dict(self.job, job_id='order-b')))
+            self.submit()
+        # The limit was lowered after both were accepted, and one call has been dialled since.
+        with patch.dict(os.environ, {'GODSPEED_PHONE_DAILY_LIMIT': '1'}):
+            with patch.object(service.phone, 'call', return_value={'conversation_id': 'conv_a'}) as dial, \
+                 patch.object(service.phone, 'result', return_value={'status': 'done', 'transcript': []}):
+                service.tick()
+                service.tick()   # the first call finished
+                service.tick()   # the second must not dial: the limit of one is used
+                self.assertEqual(dial.call_count, 1)
+        self.assertEqual(service.rpc({'action': 'result', 'job_id': 'order-b'})['status'], 'queued')
+
     def test_unknown_action_and_unknown_job(self):
         with self.assertRaises(ValueError):
             service.rpc({'action': 'dial'})
